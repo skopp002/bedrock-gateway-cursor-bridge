@@ -115,7 +115,7 @@ def test_response_translation_with_tools_refusal_and_cache_usage():
         ],
         "stop_reason": "tool_use",
         "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 5},
-    }, requested_model="bedrock-claude-haiku")
+    }, requested_model="bedrock-haiku")
     choice = out["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
     assert choice["message"]["content"] == "Working"
@@ -165,3 +165,27 @@ def test_stream_translator():
     assert finishes[-1] == "tool_calls"
     assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["completion_tokens"] == 12
     assert chunks[-1]["usage"]["prompt_tokens"] == 7
+
+
+def test_prompt_cache_breakpoints():
+    req = {"messages": [{"role": "system", "content": "be brief"},
+                        {"role": "user", "content": "hi"}],
+           "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}
+    body = build_anthropic_body(req, model="m", default_max_tokens=10, prompt_cache="1h")
+    marker = {"type": "ephemeral", "ttl": "1h"}
+    assert body["system"] == [{"type": "text", "text": "be brief", "cache_control": marker}]
+    assert "cache_control" not in body["tools"][-1]  # the system breakpoint covers tools
+    assert body["messages"][-1]["content"][-1]["cache_control"] == marker
+
+    no_system = build_anthropic_body({**req, "messages": req["messages"][1:]}, model="m",
+                                     default_max_tokens=10, prompt_cache="5m")
+    assert no_system["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+    off = build_anthropic_body(req, model="m", default_max_tokens=10)
+    assert "cache_control" not in json.dumps(off)
+
+
+def test_max_tokens_clamped_to_model_ceiling():
+    req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 999999}
+    assert build_anthropic_body(req, model="m", default_max_tokens=10,
+                                model_max_tokens=64000)["max_tokens"] == 64000

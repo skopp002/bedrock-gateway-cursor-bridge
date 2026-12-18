@@ -85,6 +85,7 @@ class Edge:
            sits on the chord between its endpoints. Use this rather than letting a
            straight arrow pass under an unrelated component, which reads as a
            connection that does not exist.
+    step: order number drawn as a badge left of the label (None = no badge).
     """
     src: str
     dst: str
@@ -93,6 +94,7 @@ class Edge:
     nudge_x: float = 0.0
     nudge_y: float = 0.0
     curve: float = 0.0
+    step: int | None = None
 
 
 @dataclass
@@ -242,6 +244,29 @@ def check_account_ids(spec):
     strings += [e.label for e in spec.edges]
     return [f"account ID {m} appears in the diagram text"
             for s in strings for m in re.findall(r"\b\d{12}\b", s or "")]
+
+
+def check_mathtext(spec):
+    """Two unescaped '$' in one string turn the text between them into matplotlib
+    mathtext (italic, spaces dropped), e.g. "$.jwt.uid ... $.jwt.team". Escape as \\$."""
+    strings = [z.label for z in spec.zones] + [spec.note, spec.title, spec.subtitle]
+    for n in spec.nodes.values():
+        strings += [n.caption, n.sub]
+    strings += [e.label for e in spec.edges]
+    return [f"unescaped '$' pair renders as mathtext: {s[:60]!r}"
+            for s in strings if len(re.findall(r"(?<!\\)\$", s or "")) >= 2]
+
+
+def check_steps(spec):
+    """Edge order numbers, when used, are unique and have no gaps, so the reader
+    can follow 1, 2, 3 ... without hunting for a missing step."""
+    steps = [e.step for e in spec.edges if e.step is not None]
+    if not steps:
+        return []
+    problems = [f"step {n} is used more than once" for n in sorted(set(steps))
+                if steps.count(n) > 1]
+    missing = sorted(set(range(min(steps), max(steps) + 1)) - set(steps))
+    return problems + [f"step {n} is missing" for n in missing]
 
 
 def check_endpoints(spec):
@@ -401,7 +426,8 @@ def check_glyphs(spec):
             for ch in n.art if ord(ch) > 127 and ord(ch) not in covered]
 
 
-CHECKS = [check_endpoints, check_art, check_glyphs, check_account_ids,
+CHECKS = [check_endpoints, check_art, check_glyphs, check_account_ids, check_mathtext,
+          check_steps,
           check_trust_boundary, check_zone_intrusions, check_zone_overlaps,
           check_arrows_through_tiles]
 
@@ -495,10 +521,17 @@ def draw(spec, out_path):
             linewidth=1.25, color=colour, alpha=0.95, zorder=3,
             linestyle="solid" if e.style == "solid" else "dashed",
             connectionstyle=f"arc3,rad={e.curve}", shrinkA=0, shrinkB=0))
+        lx, ly = (sx + ex) / 2 + e.nudge_x, (sy + ey) / 2 + e.nudge_y
         if e.label:
-            ax.text((sx + ex) / 2 + e.nudge_x, (sy + ey) / 2 + e.nudge_y,
-                    e.label, ha="center", va="center", fontsize=FS["edge"],
+            ax.text(lx, ly, e.label, ha="center", va="center", fontsize=FS["edge"],
                     color="#2b2b2b", zorder=6, bbox=MASK)
+        if e.step is not None:
+            # Badge sits just left of the label, measured from the label's text.
+            half = (r.size(e.label, FS["edge"])[0] / 2 + 0.19) if e.label else 0.0
+            ax.text(lx - half, ly, str(e.step), ha="center", va="center",
+                    fontsize=FS["edge"], weight="bold", color="white", zorder=7,
+                    bbox=dict(boxstyle="circle,pad=0.22", facecolor=colour,
+                              edgecolor="none"))
 
     for key, n in spec.nodes.items():
         x, y = P(key)

@@ -2,13 +2,16 @@
 
 Cursor (bridge token) -> bridge -> Gateway (that user's Okta access token)
 
-* Claude models: Chat Completions are translated to Anthropic Messages and sent to
-  ``/gateway/<id>/anthropic/v1/messages``.
+* Names the gateway lists for the developer on ``/anthropic/v1/models`` (the
+  policy's Claude aliases and profiles): Chat Completions are translated to
+  Anthropic Messages and sent to ``/gateway/<id>/anthropic/v1/messages``.
 * Every other model: the request is forwarded unchanged to
   ``/gateway/<id>/openai/v1/...``.
 
-The bridge holds no AWS credentials. Bedrock Gateway's CUSTOM_JWT authorizer
-verifies each user's Okta token and applies per-user limits.
+The bridge holds no AWS credentials and no model catalog. Bedrock Gateway's
+CUSTOM_JWT authorizer verifies each user's Okta token; its policy decides the
+names, access, routing and limits. The gateway's limit and retry headers are
+passed back to Cursor.
 """
 
 from __future__ import annotations
@@ -25,9 +28,10 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from app import __version__
+from app.catalog import Catalog, ModelCatalog
 from app.okta import OktaClient, OktaError, new_pkce_pair
 from app.pages import error_page, landing_page, token_page
-from app.sessions import Caller, SessionInvalid, SessionManager
+from app.sessions import Caller, SessionInvalid, SessionManager, hash_token
 from app.settings import Settings, get_settings
 from app.store import DynamoDbStore, Store, TokenCipher
 from app.translate import (
@@ -42,17 +46,46 @@ logger = logging.getLogger("bedrock-gateway-cursor-bridge")
 LOGIN_COOKIE = "bgw_login_state"
 LOGIN_TTL_S = 600
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+# Gateway response headers passed back to Cursor. Cursor's OpenAI client honours
+# retry-after / x-should-retry, so a used-up daily cap stops retries instead of
+# hammering the gateway; the rest identify the request and its limit headroom.
+_RELAY_EXACT = {"x-amzn-requestid", "retry-after", "retry-after-ms", "x-should-retry"}
+_RELAY_PREFIXES = ("x-amzn-gateway-", "anthropic-ratelimit-")
+
+# Gateway HTTP status -> OpenAI error type, so Cursor shows the right message.
+_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error",
+                403: "permission_error", 404: "not_found_error", 429: "rate_limit_error"}
+
+
+def gateway_headers(headers: httpx.Headers) -> dict[str, str]:
+    return {k: v for k, v in headers.items()
+            if k.lower() in _RELAY_EXACT or k.lower().startswith(_RELAY_PREFIXES)}
+
+
+def _log_gateway(who: "Caller", model: str, route: str, resp: httpx.Response) -> None:
+    h = resp.headers
+    logger.info(
+        "gateway uid=%s model=%s route=%s status=%s request_id=%s refusal=%s "
+        "limit=%s remaining=%s%s used_pct=%s retries=%s",
+        who.uid, model, route, resp.status_code, h.get("x-amzn-requestid"),
+        h.get("x-amzn-gateway-refusal"), h.get("x-amzn-gateway-limit-name"),
+        h.get("x-amzn-gateway-limit-remaining"), h.get("x-amzn-gateway-limit-unit", ""),
+        h.get("x-amzn-gateway-limit-used-percent"), h.get("x-amzn-gateway-retries"))
 
 
 class BridgeError(Exception):
     def __init__(self, status: int, message: str, *, type_: str = "invalid_request_error",
-                 code: str | None = None) -> None:
+                 code: str | None = None, headers: dict[str, str] | None = None) -> None:
         super().__init__(message)
         self.status, self.message, self.type, self.code = status, message, type_, code
+        self.headers = headers or {}
 
 
-def _error_json(status: int, message: Any, type_: str, code: Any = None) -> JSONResponse:
-    return JSONResponse(status_code=status,
+def _error_json(status: int, message: Any, type_: str, code: Any = None,
+                headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse(status_code=status, headers=headers,
                         content={"error": {"message": message, "type": type_, "code": code}})
 
 
@@ -84,6 +117,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
             session_store, TokenCipher(settings.encryption_keys), okta,
             ttl_days=settings.session_ttl_days, refresh_skew_s=settings.refresh_skew_s)
         app.state.store = session_store
+        app.state.catalog = ModelCatalog(http, settings.gateway_url, settings.model_list_ttl_s)
         try:
             yield
         finally:
@@ -94,7 +128,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
 
     @app.exception_handler(BridgeError)
     async def _bridge_error(_: Request, exc: BridgeError) -> JSONResponse:
-        return _error_json(exc.status, exc.message, exc.type, exc.code)
+        return _error_json(exc.status, exc.message, exc.type, exc.code, exc.headers)
 
     @app.exception_handler(Exception)
     async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
@@ -157,10 +191,11 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
             bridge_token, record = await request.app.state.sessions.create(tokens)
         except OktaError as exc:
             return fail(str(exc), status=502)
+        catalog = await request.app.state.catalog.fetch(tokens.access_token)
         resp = HTMLResponse(
             token_page(bridge_token=bridge_token, subject=record["subject"],
                        base_url=settings.public_base_url,
-                       aliases=sorted(settings.model_map)),
+                       aliases=sorted(catalog.cursor_names())),
             headers=NO_STORE)
         resp.delete_cookie(LOGIN_COOKIE, path="/callback")
         return resp
@@ -174,34 +209,28 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
         token = _bearer(request)
         if not token or not await request.app.state.sessions.revoke(token):
             raise BridgeError(404, "No such session", code="invalid_api_key")
+        request.app.state.catalog.forget(hash_token(token))
         return Response(status_code=204)
 
     # ------------------------------------------------------------------ models
+    async def catalog_for(request: Request, who: Caller) -> Catalog:
+        return await request.app.state.catalog.for_caller(who.session_id, who.access_token)
+
     @app.get("/v1/models")
     @app.get("/models")
     async def list_models(request: Request, who: Caller = Depends(caller)) -> dict[str, Any]:
+        """The developer's catalog as the gateway policy defines it."""
         now = int(time.time())
-        ids: list[str] = list(settings.model_map)
-        try:
-            resp = await request.app.state.http.get(
-                f"{settings.openai_base}/models",
-                headers={"Authorization": f"Bearer {who.access_token}"})
-            if resp.status_code == 200:
-                ids += [m["id"] for m in resp.json().get("data", []) if m.get("id")]
-            else:
-                logger.warning("gateway model list status=%s subject=%s",
-                               resp.status_code, who.subject)
-        except httpx.HTTPError:
-            logger.warning("gateway model list failed", exc_info=True)
-        seen: dict[str, None] = dict.fromkeys(i for i in ids if not i.startswith("claude-"))
+        names = (await catalog_for(request, who)).cursor_names()
         return {"object": "list", "data": [
-            {"id": i, "object": "model", "created": now, "owned_by": "bedrock-gateway"}
-            for i in seen]}
+            {"id": n, "object": "model", "created": now, "owned_by": "bedrock-gateway"}
+            for n in names]}
 
     # ------------------------------------------------------------------ inference
-    async def _open(request: Request, url: str, *, token: str, content: bytes,
+    async def _open(request: Request, url: str, *, who: Caller, model: str, content: bytes,
                     anthropic: bool) -> httpx.Response:
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        headers = {"Authorization": f"Bearer {who.access_token}",
+                   "Content-Type": "application/json"}
         if anthropic:
             headers["anthropic-version"] = settings.anthropic_version
         upstream = request.app.state.http.build_request("POST", url, headers=headers,
@@ -211,6 +240,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
         except httpx.HTTPError as exc:
             raise BridgeError(502, f"Could not reach Bedrock Gateway: {type(exc).__name__}",
                               type_="proxy_error") from exc
+        _log_gateway(who, model, "messages" if anthropic else "openai", resp)
         if resp.status_code >= 400:
             raw = await resp.aread()
             await resp.aclose()
@@ -220,20 +250,28 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
             except ValueError:
                 detail = raw.decode("utf-8", errors="replace")
             message = detail.get("message", detail) if isinstance(detail, dict) else detail
-            logger.warning("gateway status=%s detail=%s", resp.status_code, message)
-            raise BridgeError(resp.status_code, message, type_="gateway_error",
-                              code=detail.get("type") if isinstance(detail, dict) else None)
+            logger.warning("gateway status=%s uid=%s detail=%s", resp.status_code, who.uid,
+                           message)
+            # The refusal header names the gateway's own reason (for example
+            # gateway_spending_limit_exceeded), which a model throttle never carries.
+            code = resp.headers.get("x-amzn-gateway-refusal") or (
+                detail.get("type") if isinstance(detail, dict) else None)
+            raise BridgeError(resp.status_code, message,
+                              type_=_ERROR_TYPES.get(resp.status_code, "gateway_error"),
+                              code=code, headers=gateway_headers(resp.headers))
         return resp
 
-    async def _passthrough(request: Request, who: Caller, path: str, raw: bytes,
+    async def _passthrough(request: Request, who: Caller, path: str, model: str, raw: bytes,
                            stream: bool) -> Response:
-        resp = await _open(request, f"{settings.openai_base}/{path}", token=who.access_token,
+        resp = await _open(request, f"{settings.openai_base}/{path}", who=who, model=model,
                            content=raw, anthropic=False)
         media = resp.headers.get("content-type", "application/json")
+        relayed = gateway_headers(resp.headers)
         if not stream:
             body = await resp.aread()
             await resp.aclose()
-            return Response(body, status_code=resp.status_code, media_type=media)
+            return Response(body, status_code=resp.status_code, media_type=media,
+                            headers=relayed)
 
         async def relay() -> AsyncIterator[bytes]:
             try:
@@ -243,7 +281,7 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
                 await resp.aclose()
 
         return StreamingResponse(relay(), media_type=media,
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                                 headers={**relayed, **STREAM_HEADERS})
 
     async def _read_json(request: Request) -> tuple[bytes, dict[str, Any]]:
         raw = await request.body()
@@ -261,22 +299,24 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
         raw, payload = await _read_json(request)
         requested = payload["model"]
         stream = bool(payload.get("stream"))
-        route, target = settings.route_model(requested)
-        logger.info("chat subject=%s model=%s route=%s target=%s stream=%s",
-                    who.subject, requested, route, target, stream)
+        catalog = await catalog_for(request, who)
+        route = catalog.route(requested)
 
         if route == "openai":
-            return await _passthrough(request, who, "chat/completions", raw, stream)
+            return await _passthrough(request, who, "chat/completions", requested, raw, stream)
 
         body = build_anthropic_body(
-            payload, model=target, default_max_tokens=settings.default_max_tokens)
-        resp = await _open(request, settings.messages_url, token=who.access_token,
+            payload, model=requested, default_max_tokens=settings.default_max_tokens,
+            model_max_tokens=catalog.max_tokens(requested), prompt_cache=settings.prompt_cache)
+        resp = await _open(request, settings.messages_url, who=who, model=requested,
                            content=json.dumps(body).encode(), anthropic=True)
+        relayed = gateway_headers(resp.headers)
 
         if not stream:
             data = json.loads(await resp.aread())
             await resp.aclose()
-            return JSONResponse(anthropic_message_to_openai_chat(data, requested_model=requested))
+            return JSONResponse(anthropic_message_to_openai_chat(data, requested_model=requested),
+                                headers=relayed)
 
         include_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
         translator = StreamTranslator(requested, include_usage=include_usage)
@@ -305,19 +345,18 @@ def create_app(settings: Settings | None = None, *, store: Store | None = None,
                 await resp.aclose()
 
         return StreamingResponse(events(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                                 headers={**relayed, **STREAM_HEADERS})
 
     @app.post("/v1/responses")
     @app.post("/responses")
     async def responses(request: Request, who: Caller = Depends(caller)) -> Response:
         raw, payload = await _read_json(request)
-        route, _ = settings.route_model(payload["model"])
-        if route == "messages":
+        if (await catalog_for(request, who)).route(payload["model"]) == "messages":
             raise BridgeError(
                 400, "Claude models are served through /v1/chat/completions on this bridge; "
                      "the Responses API is only passed through for non-Claude models.")
-        logger.info("responses subject=%s model=%s", who.subject, payload["model"])
-        return await _passthrough(request, who, "responses", raw, bool(payload.get("stream")))
+        return await _passthrough(request, who, "responses", payload["model"], raw,
+                                  bool(payload.get("stream")))
 
     return app
 

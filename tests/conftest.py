@@ -28,7 +28,6 @@ def make_settings(**overrides: Any) -> Settings:
         public_base_url=PUBLIC,
         encryption_keys=[Fernet.generate_key().decode()],
         dynamodb_table="cursor-bridge-sessions",
-        model_map={"bedrock-claude-haiku": "us.anthropic.claude-haiku-4-5"},
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)

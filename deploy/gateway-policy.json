@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "gateway": {
+    "resource_based_policy": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "OktaCallersThroughTheBridgeEndpointOnly",
+          "Effect": "Allow",
+          "Principal": "*",
+          "Action": ["bedrock:InvokeModel", "bedrock:ListGatewayModels"],
+          "Resource": "arn:aws:bedrock:${AWS_REGION}:${ACCOUNT_ID}:gateway/${GATEWAY_ID}",
+          "Condition": { "StringEquals": { "aws:SourceVpce": "${BRIDGE_VPC_ENDPOINT_ID}" } }
+        }
+      ]
+    },
+    "authorizers": [
+      {
+        "type": "CUSTOM_JWT",
+        "custom_jwt_authorizer": {
+          "discovery_url": "${OKTA_ISSUER}/.well-known/openid-configuration",
+          "allowed_audience": ["${OKTA_AUDIENCE}"],
+          "allowed_scopes": ["bedrock.invoke"],
+          "custom_claims": [
+            {
+              "inbound_token_claim_name": "cid",
+              "inbound_token_claim_value_type": "STRING",
+              "authorizing_claim_match_value": {
+                "claim_match_operator": "EQUALS",
+                "claim_match_value": { "match_value_string": "${OKTA_CLIENT_ID}" }
+              }
+            }
+          ]
+        },
+        "identity": [
+          { "label": "caller_id", "key": "$.jwt.uid" },
+          { "label": "team", "key": "$.jwt.team" }
+        ],
+        "role_arn": "${TOKEN_CALLERS_ROLE_ARN}"
+      }
+    ]
+  },
+  "models": {
+    "resource_providers": [
+      {
+        "provider_id": "bedrock-us",
+        "type": "connector",
+        "connector_id": "bedrock-runtime",
+        "geo": "us",
+        "allow_provider_model_passthrough": false,
+        "retry": [{ "on_status": [503, 529], "max_retries": 1 }]
+      }
+    ],
+    "user_models": {
+      "model_groups": [
+        { "type": "alias", "name": "bedrock-sonnet", "model": "anthropic.claude-sonnet-5-5" },
+        { "type": "alias", "name": "bedrock-haiku", "model": "anthropic.claude-haiku-5-5" },
+        { "type": "alias", "name": "bedrock-gpt", "model": "openai.gpt-5.4" }
+      ]
+    },
+    "target_filtering": [
+      {
+        "id": "messages-lists-claude-only",
+        "type": "drop_by_default",
+        "scope": { "api": "messages" },
+        "keep_if_any_match": [{ "model": "anthropic.*" }]
+      },
+      {
+        "id": "openai-paths-list-no-claude",
+        "type": "keep_by_default",
+        "scope": { "api": ["chat_completions", "responses"] },
+        "drop_if_any_match": [{ "model": "anthropic.*" }]
+      },
+      {
+        "id": "contractors-haiku-only",
+        "type": "drop_by_default",
+        "scope": { "identity.team": "contractor" },
+        "keep_if_any_match": [{ "model": "anthropic.claude-haiku-*" }]
+      }
+    ],
+    "limits": [
+      {
+        "id": "per-developer",
+        "group_by": ["identity.caller_id"],
+        "entries": [
+          {
+            "spend": [
+              { "amount": "50", "unit": "USD", "period": "day" },
+              { "amount": "500", "unit": "USD", "period": "month" }
+            ],
+            "rate": [{ "amount": "120", "unit": "requests", "period": "minute" }]
+          }
+        ]
+      },
+      {
+        "id": "per-team-monthly",
+        "group_by": ["identity.team"],
+        "entries": [
+          { "match": { "identity.team": "contractor" },
+            "spend": [{ "amount": "1000", "unit": "USD", "period": "month" }] },
+          { "spend": [{ "amount": "10000", "unit": "USD", "period": "month" }] }
+        ]
+      }
+    ],
+    "routing": []
+  }
+}

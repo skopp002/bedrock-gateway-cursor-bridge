@@ -5,7 +5,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:4000}"
-MODEL="${MODEL:-bedrock-claude-haiku}"
+MODEL="${MODEL:-bedrock-haiku}"
 : "${BRIDGE_TOKEN:?Set BRIDGE_TOKEN to the token shown after signing in at $BASE_URL/login}"
 AUTH=(-H "Authorization: Bearer $BRIDGE_TOKEN")
 

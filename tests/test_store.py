@@ -55,3 +55,13 @@ def test_cipher_supports_key_rotation():
     assert TokenCipher([new, old]).decrypt(sealed) == "refresh-token"
     with pytest.raises(ValueError):
         TokenCipher([new]).decrypt(sealed)
+
+
+def test_cipher_accepts_secrets_manager_generated_key():
+    """CloudFormation generates a 43-char alphanumeric key (no '=' padding)."""
+    import secrets
+    import string
+
+    key = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(43))
+    cipher = TokenCipher([key])
+    assert cipher.decrypt(cipher.encrypt("rt")) == "rt"

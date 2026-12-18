@@ -6,7 +6,8 @@
 Sequence layout (participants = columns, one numbered step per row), so arrows
 can't cross unrelated components. Ground truth: app/main.py (/login, /callback,
 /v1/chat/completions), app/sessions.py (refresh within REFRESH_SKEW_S = 60 s of
-expiry), app/pages.py (Cursor instructions), examples/gateway-policy.okta.json.
+expiry), app/catalog.py (per-developer listings), app/pages.py (Cursor
+instructions), deploy/gateway-policy.json (aliases, filters, limits).
 
 Checks before writing the PNG: every step names a declared participant, every
 label fits its arrow span, no 12-digit account IDs, and no overlapping text.
@@ -36,7 +37,7 @@ PARTICIPANTS = {
     "CLOUD":  ("Cursor", "Cursor cloud", "Cursor's servers", CURSOR),
     "BRIDGE": ("fargate.png", "Bridge", "ECS Fargate, behind ALB", CAT["compute"]),
     "OKTA":   ("Okta", "Okta", "custom authorization server", OKTA),
-    "GW":     ("bedrock.png", "Bedrock Gateway", "CUSTOM_JWT, per-user limits", CAT["ml"]),
+    "GW":     ("bedrock.png", "Bedrock Gateway", "policy: Okta JWT, aliases, limits", CAT["ml"]),
     "MODEL":  ("bedrock.png", "Claude on Bedrock", "inference profile", CAT["ml"]),
 }
 ORDER = list(PARTICIPANTS)
@@ -64,20 +65,21 @@ PHASES = [
         Step("DEV", "OKTA", "sign in with corporate credentials + MFA", "dashed"),
         Step("OKTA", "BRIDGE", "back to /callback; bridge swaps the code for access + refresh tokens", "dashed"),
         Step("BRIDGE", "BRIDGE", "store encrypted refresh token; issue personal bgw_\u2026 token"),
-        Step("BRIDGE", "DEV", "page shows the bgw_\u2026 token once, with Cursor instructions"),
+        Step("BRIDGE", "GW", "list the models the gateway policy gives this developer"),
+        Step("BRIDGE", "DEV", "page shows the bgw_\u2026 token once, the developer's models, Cursor steps"),
         Step("DEV", "IDE", "Settings \u2192 Models: bgw_\u2026 as OpenAI API Key, "
-                           "Base URL https://<bridge>/v1, add bedrock-claude-sonnet"),
+                           "Base URL https://<bridge>/v1, add bedrock-sonnet"),
     ]),
     Phase("B.  Every chat or agent request", "no further sign-in while the Okta session lasts", [
-        Step("DEV", "IDE", "ask in chat / agent with model bedrock-claude-sonnet"),
+        Step("DEV", "IDE", "ask in chat / agent with model bedrock-sonnet"),
         Step("IDE", "CLOUD", "request"),
         Step("CLOUD", "BRIDGE", "POST /v1/chat/completions, Bearer bgw_\u2026"),
         Step("BRIDGE", "OKTA", "refresh, only if the token expires in <60 s", "dashed"),
-        Step("BRIDGE", "GW", "Messages API request, Bearer = the developer's Okta token"),
-        Step("GW", "GW", "verify Okta JWT; caller_id = uid; check limits"),
-        Step("GW", "MODEL", "invoke Claude, attributed to the developer"),
-        Step("MODEL", "BRIDGE", "streamed response (through the gateway)"),
-        Step("BRIDGE", "CLOUD", "translated to an OpenAI-style stream"),
+        Step("BRIDGE", "GW", "Messages request (cache breakpoints), Bearer = Okta token, via PrivateLink"),
+        Step("GW", "GW", "verify Okta JWT; labels caller_id = uid, team; team model filter; developer and team limits"),
+        Step("GW", "MODEL", "alias bedrock-sonnet \u2192 us. Claude profile; log cost per developer"),
+        Step("MODEL", "BRIDGE", "streamed response + gateway limit headers"),
+        Step("BRIDGE", "CLOUD", "OpenAI-style stream; limit and retry headers passed on"),
         Step("CLOUD", "IDE", "answer and code edits appear in Cursor"),
     ]),
 ]
@@ -86,8 +88,10 @@ NOTE = (
     "What the developer sees when something stops them:\n"
     "\u2022  401 \u201cYour Okta session has ended \u2026 Sign in at https://<bridge>/login\u201d: "
     "repeat phase A and paste the new token.\n"
-    "\u2022  429 from Bedrock Gateway: their own spend limit is used up (other developers "
-    "are unaffected).    \u2022  403: the policy doesn't allow that model for them."
+    "\u2022  429 gateway_spending_limit_exceeded: their own (or their team's) limit is used up; the "
+    "message names the limit and when it resets, and Cursor stops retrying (x-should-retry: false).\n"
+    "\u2022  400 gateway_unroutable_request: the policy doesn't give that model to their team.  "
+    "The model list only ever shows names they may use."
 )
 
 TITLE = "How a developer gets access and runs inference from Cursor"
@@ -105,10 +109,16 @@ def xs():
     return {k: LEFT + i * COL_W for i, k in enumerate(ORDER)}
 
 
+def canvas_w() -> float:
+    return LEFT + COL_W * (len(ORDER) - 1) + 1.05
+
+
 def span_of(s: Step, x) -> float:
-    """Width a label may use: its arrow's span, or a fixed box for self-steps."""
+    """Width a label may use: its arrow's span, or for a self-step a box that must
+    also stay inside the phase band (which ends 0.30 in from the canvas edge)."""
     if s.src == s.dst:
-        return COL_W * 1.45
+        room = canvas_w() - 0.30 - (x[s.src] - 0.06) - 0.45
+        return min(COL_W * 1.45, room)
     return abs(x[s.dst] - x[s.src]) - 0.30
 
 
@@ -137,6 +147,12 @@ def checks(r) -> list[str]:
                 if lines > 3:
                     problems.append(f"{ph.title} step {i}: label needs {lines} lines "
                                     f"to fit its arrow; shorten it")
+                if s.src == s.dst:
+                    w = max(r.size(ln, FS["step"])[0]
+                            for ln in wrapped(r, s, x).split("\n")) + 0.30
+                    if x[s.src] - 0.06 + w > canvas_w() - 0.30:
+                        problems.append(f"{ph.title} step {i}: self-step box runs past "
+                                        f"the phase band; shorten it")
     problems += [f"account ID {m} in diagram text"
                  for t in text for m in re.findall(r"\b\d{12}\b", t)]
     return problems
@@ -156,7 +172,7 @@ def main() -> int:
     rows_h = sum(row_h(r, s, x) for p in PHASES for s in p.steps)
     note_lines = NOTE.count("\n") + 1
     note_h = r.size("Ag", FS["note"])[1] * (1 + 1.55 * (note_lines - 1))
-    W = LEFT + COL_W * (len(ORDER) - 1) + 1.05
+    W = canvas_w()
     body_h = HEAD_H + len(PHASES) * (PHASE_H + 0.04) + rows_h + 0.25
     H = 0.95 + body_h + note_h + 0.55
 

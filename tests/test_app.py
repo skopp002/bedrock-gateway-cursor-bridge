@@ -31,18 +31,30 @@ def gateway_ok(request: httpx.Request) -> httpx.Response:
     if path.endswith("/openai/v1/chat/completions"):
         return httpx.Response(200, json={"id": "x", "object": "chat.completion",
                                          "passthrough": True})
+    if path.endswith("/anthropic/v1/models"):
+        return httpx.Response(200, json={"data": [
+            {"id": "bedrock-haiku", "display_name": "Haiku", "max_tokens": 64000},
+            {"id": "us.anthropic.claude-haiku-4-5", "max_tokens": 64000},
+            {"id": "claude-eng-default"}]})
     if path.endswith("/openai/v1/models"):
-        return httpx.Response(200, json={"data": [{"id": "openai.gpt-oss-120b"},
-                                                  {"id": "us.anthropic.claude-haiku-4-5"},
-                                                  {"id": "claude-eng-default"}]})
+        return httpx.Response(200, json={"data": [{"id": "openai.gpt-oss-120b"}]})
     return httpx.Response(404)
+
+
+LIMIT_HEADERS = {
+    "x-amzn-requestid": "req-123",
+    "x-amzn-gateway-arn": "arn:aws:bedrock:us-east-1:111122223333:gateway/gw_test",
+    "x-amzn-gateway-limit-name": "per-developer-daily",
+    "x-amzn-gateway-limit-remaining": "12.5",
+    "x-amzn-gateway-limit-unit": "usd",
+}
 
 
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def chat(model="bedrock-claude-haiku", **extra):
+def chat(model="bedrock-haiku", **extra):
     return {"model": model, "messages": [{"role": "user", "content": "ping"}], **extra}
 
 
@@ -83,7 +95,7 @@ def test_each_user_reaches_gateway_with_their_own_okta_token(make_client, upstre
     subjects = [unverified_claims(r.headers["authorization"].split()[1])["sub"] for r in sent]
     assert subjects == ["alice@example.com", "bob@example.com"]
     assert sent[0].headers["anthropic-version"] == "2023-06-01"
-    assert json.loads(sent[0].content)["model"] == "us.anthropic.claude-haiku-4-5"
+    assert json.loads(sent[0].content)["model"] == "bedrock-haiku"
     # the bridge token itself never leaves the bridge
     for r in upstream.requests:
         assert alice not in str(r.headers.raw) and alice.encode() not in r.content
@@ -152,15 +164,63 @@ def test_streaming_claude(make_client, upstream):
     assert body.rstrip().endswith("data: [DONE]")
 
 
-def test_gateway_error_before_stream_returns_real_status(make_client, upstream):
-    upstream.gateway_handler = lambda req: httpx.Response(
-        429, json={"error": {"type": "rate_limit_error", "message": "Spend limit reached"}})
+def test_gateway_limit_refusal_reaches_cursor_with_retry_headers(make_client, upstream):
+    def handler(req):
+        if req.url.path.endswith("/messages"):
+            return httpx.Response(429, headers={
+                "x-amzn-gateway-refusal": "gateway_spending_limit_exceeded",
+                "retry-after": "36000", "x-should-retry": "false",
+                "x-amzn-requestid": "req-9"},
+                json={"type": "error", "error": {
+                    "type": "rate_limit_error",
+                    "message": "gateway_spending_limit_exceeded: The request exceeds spending "
+                               "limit per-developer-daily; retry after 2026-12-19T00:00:00Z."}})
+        return gateway_ok(req)
+    upstream.gateway_handler = handler
     client = make_client()
     token = sign_in(client)
     r = client.post("/v1/chat/completions", headers=auth(token), json=chat(stream=True))
     assert r.status_code == 429
-    assert r.json()["error"] == {"message": "Spend limit reached", "type": "gateway_error",
-                                 "code": "rate_limit_error"}
+    err = r.json()["error"]
+    assert err["type"] == "rate_limit_error"
+    assert err["code"] == "gateway_spending_limit_exceeded"
+    assert "per-developer-daily" in err["message"]
+    # Cursor's OpenAI client honours these, so it stops retrying a used-up daily cap.
+    assert r.headers["retry-after"] == "36000"
+    assert r.headers["x-should-retry"] == "false"
+    assert r.headers["x-amzn-requestid"] == "req-9"
+
+
+def test_gateway_headers_and_catalog_limits_on_success(make_client, upstream):
+    def handler(req):
+        resp = gateway_ok(req)
+        if req.url.path.endswith("/messages"):
+            resp.headers.update(LIMIT_HEADERS)
+        return resp
+    upstream.gateway_handler = handler
+    client = make_client()
+    token = sign_in(client)
+    r = client.post("/v1/chat/completions", headers=auth(token),
+                    json=chat(max_tokens=200000))
+    assert r.status_code == 200
+    for k, v in LIMIT_HEADERS.items():
+        assert r.headers[k] == v
+    sent = json.loads([q for q in upstream.gateway_requests()
+                       if q.url.path.endswith("/messages")][-1].content)
+    assert sent["model"] == "bedrock-haiku"  # the policy alias goes to the gateway as-is
+    assert sent["max_tokens"] == 64000  # clamped to what the gateway lists for the model
+    assert sent["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_catalog_is_cached_per_session(make_client, upstream):
+    upstream.gateway_handler = gateway_ok
+    client = make_client()
+    token = sign_in(client)
+    for _ in range(3):
+        client.post("/v1/chat/completions", headers=auth(token), json=chat())
+    lists = [q for q in upstream.gateway_requests() if q.url.path.endswith("/models")]
+    # one pair at sign-in (token page), one pair for the session
+    assert len(lists) == 4
 
 
 def test_non_claude_models_pass_through_unchanged(make_client, upstream):
@@ -176,12 +236,24 @@ def test_non_claude_models_pass_through_unchanged(make_client, upstream):
     assert unverified_claims(sent.headers["authorization"].split()[1])["sub"] == "alice@example.com"
 
 
-def test_models_lists_aliases_and_gateway_models_without_claude_prefix(make_client, upstream):
+def test_models_come_from_the_gateway_policy_without_claude_prefix(make_client, upstream):
     upstream.gateway_handler = gateway_ok
     client = make_client()
     token = sign_in(client)
     ids = [m["id"] for m in client.get("/v1/models", headers=auth(token)).json()["data"]]
-    assert ids == ["bedrock-claude-haiku", "openai.gpt-oss-120b", "us.anthropic.claude-haiku-4-5"]
+    assert ids == ["bedrock-haiku", "us.anthropic.claude-haiku-4-5", "openai.gpt-oss-120b"]
+    listed = [q for q in upstream.gateway_requests() if q.url.path.endswith("/models")][-1]
+    assert unverified_claims(listed.headers["authorization"].split()[1])["uid"] == "00ualice"
+
+
+def test_token_page_lists_the_developers_gateway_models(make_client, upstream):
+    upstream.gateway_handler = gateway_ok
+    client = make_client()
+    resp = client.get("/login", follow_redirects=False)
+    state = parse_qs(urlparse(resp.headers["location"]).query)["state"][0]
+    page = client.get("/callback", params={"code": "alice", "state": state}).text
+    assert "<code>bedrock-haiku</code>" in page
+    assert "claude-eng-default" not in page
 
 
 def test_revoke_ends_session_and_revokes_at_okta(make_client, upstream):
@@ -195,11 +267,13 @@ def test_revoke_ends_session_and_revokes_at_okta(make_client, upstream):
 
 
 def test_responses_api_rejects_claude_but_passes_others(make_client, upstream):
-    upstream.gateway_handler = lambda req: httpx.Response(200, json={"ok": True})
+    upstream.gateway_handler = lambda req: (
+        gateway_ok(req) if req.url.path.endswith("/models") else
+        httpx.Response(200, json={"ok": True}))
     client = make_client()
     token = sign_in(client)
     assert client.post("/v1/responses", headers=auth(token),
-                       json={"model": "bedrock-claude-haiku", "input": "x"}).status_code == 400
+                       json={"model": "bedrock-haiku", "input": "x"}).status_code == 400
     r = client.post("/v1/responses", headers=auth(token),
                     json={"model": "openai.gpt-5.4", "input": "x"})
     assert r.json() == {"ok": True}

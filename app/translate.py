@@ -174,15 +174,26 @@ def build_anthropic_body(
     *,
     model: str,
     default_max_tokens: int,
+    model_max_tokens: int | None = None,
+    prompt_cache: str = "off",
 ) -> dict[str, Any]:
-    """temperature/top_p/top_k are not forwarded: current Claude models return 400."""
+    """temperature/top_p/top_k are not forwarded: current Claude models return 400.
+
+    ``model_max_tokens`` is the output ceiling the gateway lists for the model; the
+    request is clamped to it. ``prompt_cache`` ("off", "5m", "1h") adds two cache
+    breakpoints: after the system prompt (which also covers the tools) and after the
+    latest turn, so each agent step re-reads the conversation from cache.
+    """
     system, messages = openai_messages_to_anthropic(request.get("messages") or [])
     max_tokens = (request.get("max_completion_tokens") or request.get("max_tokens")
                   or default_max_tokens)
+    max_tokens = int(max_tokens)
+    if model_max_tokens:
+        max_tokens = min(max_tokens, model_max_tokens)
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": int(max_tokens),
+        "max_tokens": max_tokens,
         "stream": bool(request.get("stream")),
     }
     if system:
@@ -204,7 +215,24 @@ def build_anthropic_body(
         )
         if choice is not None:
             body["tool_choice"] = choice
+
+    if prompt_cache != "off":
+        _add_cache_breakpoints(body, prompt_cache)
     return body
+
+
+def _add_cache_breakpoints(body: dict[str, Any], ttl: str) -> None:
+    marker: dict[str, Any] = {"type": "ephemeral"}
+    if ttl == "1h":
+        marker["ttl"] = "1h"
+    if body.get("system"):
+        body["system"] = [{"type": "text", "text": body["system"],
+                           "cache_control": dict(marker)}]
+    elif body.get("tools"):
+        body["tools"][-1]["cache_control"] = dict(marker)
+    last = body["messages"][-1]["content"]
+    if last:
+        last[-1]["cache_control"] = dict(marker)
 
 
 def _usage(usage: dict[str, Any]) -> dict[str, Any]:

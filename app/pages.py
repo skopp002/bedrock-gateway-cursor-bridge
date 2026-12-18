@@ -30,7 +30,9 @@ make is attributed to you and governed by your organization's Bedrock Gateway po
 
 
 def token_page(*, bridge_token: str, subject: str, base_url: str, aliases: list[str]) -> str:
-    alias_items = "".join(f"<li><code>{escape(a)}</code></li>" for a in aliases)
+    alias_items = "".join(f"<li><code>{escape(a)}</code></li>" for a in aliases) or (
+        "<li><em>The gateway lists no models for you right now. Ask your platform team "
+        "to check the gateway policy.</em></li>")
     return _page("Your Cursor bridge token", f"""
 <h1>Signed in as {escape(subject)}</h1>
 <p>This is your personal bridge token. <strong>It is shown only once.</strong>
@@ -45,7 +47,8 @@ Treat it like a password; it lets requests run under your identity.</p>
 <li><strong>Anthropic API Key</strong>: leave empty. Cursor sends every model named
   <code>claude-*</code> there, which bypasses the gateway.</li>
 <li><strong>AWS Bedrock</strong>: leave off. It calls Bedrock directly, not through the gateway.</li>
-<li>Add these models and select one in chat or agent:<ul>{alias_items}</ul></li>
+<li>Add these models (the ones the gateway policy gives you) as custom models and
+  select one in chat or agent:<ul>{alias_items}</ul></li>
 </ol>
 <p class="warn">If your Okta session ends (you're deactivated, or the refresh token
 expires), Cursor will get an error telling you to sign in here again.</p>""")
